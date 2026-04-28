@@ -70,10 +70,11 @@ class StyledButton(tk.Button):
 # ============ 性能监控独立线程 ============
 class _PerfMonitorThread(threading.Thread):
     """独立性能监控线程基类"""
-    def __init__(self, interval, callback):
+    def __init__(self, interval, callback, collect_fn=None):
         super().__init__(daemon=True)
         self.interval = interval
         self.callback = callback  # 回调函数，用于传递数据
+        self.collect_fn = collect_fn  # 可注入的采集函数，默认用子类 _collect
         self.stop_event = threading.Event()
         self._last_run = 0
 
@@ -84,7 +85,10 @@ class _PerfMonitorThread(threading.Thread):
         while not self.stop_event.is_set():
             now = time.time()
             if now - self._last_run >= self.interval:
-                value = self._collect()
+                if self.collect_fn:
+                    value = self.collect_fn()
+                else:
+                    value = self._collect()
                 if value is not None:
                     self.callback(value)
                 self._last_run = now
@@ -97,8 +101,8 @@ class _PerfMonitorThread(threading.Thread):
 
 class FPSMonitorThread(_PerfMonitorThread):
     """FPS 独立监控线程"""
-    def __init__(self, interval, callback):
-        super().__init__(interval, callback)
+    def __init__(self, interval, callback, collect_fn=None):
+        super().__init__(interval, callback, collect_fn)
 
     def _collect(self):
         return _get_fps()
@@ -106,8 +110,8 @@ class FPSMonitorThread(_PerfMonitorThread):
 
 class CPUMonitorThread(_PerfMonitorThread):
     """CPU 独立监控线程"""
-    def __init__(self, interval, callback):
-        super().__init__(interval, callback)
+    def __init__(self, interval, callback, collect_fn=None):
+        super().__init__(interval, callback, collect_fn)
 
     def _collect(self):
         return _get_cpu()
@@ -115,8 +119,8 @@ class CPUMonitorThread(_PerfMonitorThread):
 
 class MemMonitorThread(_PerfMonitorThread):
     """内存独立监控线程"""
-    def __init__(self, interval, callback):
-        super().__init__(interval, callback)
+    def __init__(self, interval, callback, collect_fn=None):
+        super().__init__(interval, callback, collect_fn)
 
     def _collect(self):
         return _get_mem()
@@ -124,19 +128,40 @@ class MemMonitorThread(_PerfMonitorThread):
 
 class GPUMonitorThread(_PerfMonitorThread):
     """GPU 独立监控线程"""
-    def __init__(self, interval, callback):
-        super().__init__(interval, callback)
+    def __init__(self, interval, callback, collect_fn=None):
+        super().__init__(interval, callback, collect_fn)
 
     def _collect(self):
         return _get_gpu()
 
 
+class _AppMonitorThread(threading.Thread):
+    """应用进程监控线程（定时轮询，触发回调）"""
+    def __init__(self, interval, callback):
+        super().__init__(daemon=True)
+        self.interval = interval
+        self.callback = callback
+        self.stop_event = threading.Event()
+        self._last_run = 0
+
+    def stop(self):
+        self.stop_event.set()
+
+    def run(self):
+        while not self.stop_event.is_set():
+            now = time.time()
+            if now - self._last_run >= self.interval:
+                self.callback(None)  # 应用采集逻辑在回调里，不在此线程
+                self._last_run = now
+            time.sleep(0.5)
+
+
 # ============ 性能监控全局状态 ============
 _perf_state = {
-    'fps': {'last_vsync': 0, 'last_time': None, 'initialized': False, 'value': None},
     'cpu': {'last_total': 0, 'last_idle': 0, 'initialized': False, 'value': None},
     'mem': {'value': None},
-    'gpu': {'last_busy': 0, 'last_total': 0, 'initialized': False, 'value': None}
+    'gpu': {'last_busy': 0, 'last_total': 0, 'initialized': False, 'value': None},
+    'app': {'value': None}
 }
 DEVICE_ID = None
 
@@ -632,7 +657,7 @@ class QNXShell:
 class ADBTool:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.geometry("1200x700")
+        self.root.geometry("1400x850")
         self.root.title("ADB智能工具箱 v14.0.1")
         self.root.configure(bg=COLORS['bg'])
 
@@ -1053,6 +1078,50 @@ class ADBTool:
         tk.Label(ctrl, text="性能监控台", font=('Microsoft YaHei UI', 13, 'bold'),
                  fg=COLORS['primary'], bg=COLORS['white'], pady=8).pack()
 
+        # 平台选择
+        plat_row = tk.Frame(ctrl, bg=COLORS['white'])
+        plat_row.pack(pady=(4, 0))
+        tk.Label(plat_row, text="车辆平台:", font=('Microsoft YaHei UI', 9),
+                 bg=COLORS['white']).pack(side='left', padx=(10, 4))
+        self.perf_platform = tk.StringVar(value='SA8295')
+        plat_combo = ttk.Combobox(plat_row, textvariable=self.perf_platform,
+                                   values=['SA8295', 'SA8155', 'RK3588', 'S8838'],
+                                   width=10, state='readonly', font=('Microsoft YaHei UI', 9))
+        plat_combo.pack(side='left')
+        tk.Label(plat_row, text="（当前仅 SA8295 完整支持，其余平台待补充）",
+                 font=('Microsoft YaHei UI', 8), fg='#999',
+                 bg=COLORS['white']).pack(side='left', padx=6)
+
+        # 应用过滤
+        app_row = tk.Frame(ctrl, bg=COLORS['white'])
+        app_row.pack(pady=(4, 0))
+        self.perf_app_enabled = tk.BooleanVar(value=False)
+        self.perf_app_filter = tk.StringVar(value='')
+
+        def _on_app_toggle():
+            if self.perf_app_enabled.get():
+                self.perf_app_combo.pack(side='left', padx=4)
+                # 显示右列（应用监控面板）
+                self.app_col.grid(row=0, column=1, sticky='nsew', padx=4, pady=4)
+                self.app_col.master.columnconfigure(1, weight=1)
+                # 通过 adb shell top 获取前 10 进程名
+                threading.Thread(target=self._load_top_processes, daemon=True).start()
+            else:
+                self.perf_app_combo.pack_forget()
+                self.perf_app_filter.set('')
+                # 隐藏右列
+                self.app_col.grid_forget()
+                self.app_col.master.columnconfigure(1, weight=0)
+
+        tk.Checkbutton(app_row, text="应用过滤", variable=self.perf_app_enabled,
+                       command=_on_app_toggle, font=('Microsoft YaHei UI', 9),
+                       bg=COLORS['white']).pack(side='left', padx=(10, 4))
+        self.perf_app_combo = ttk.Combobox(
+            app_row, textvariable=self.perf_app_filter,
+            values=[], width=50, font=('Microsoft YaHei UI', 9))
+        self.perf_app_combo.pack(side='left', padx=4)
+        self.perf_app_combo.pack_forget()  # 默认隐藏
+
         btn_row = tk.Frame(ctrl, bg=COLORS['white'])
         btn_row.pack(pady=8)
         StyledButton(btn_row, text="开始监控", bg_color=COLORS['success'],
@@ -1075,40 +1144,57 @@ class ADBTool:
                                      font=('Microsoft YaHei UI', 9), bg=COLORS['white'])
         self.lbl_perf_dur.pack(side='left', padx=10)
 
-        # 2x2 图表区域
+        # ── 图表区域（grid 布局，支持动态列）───────────────────────────────
         charts_frame = tk.Frame(main, bg=COLORS['bg'])
         charts_frame.pack(fill='both', expand=True)
+        charts_frame.columnconfigure(0, weight=1)  # 左列（CPU/内存/GPU）
+        charts_frame.columnconfigure(1, weight=0)  # 右列（应用监控，默认隐藏）
+        charts_frame.rowconfigure(0, weight=1)
 
-        # 第一行：FPS 和 CPU
-        row1 = tk.Frame(charts_frame, bg=COLORS['bg'])
-        row1.pack(fill='x', expand=True)
+        # 左列：CPU / 内存 / GPU 竖排
+        left_col = tk.Frame(charts_frame, bg=COLORS['bg'])
+        left_col.grid(row=0, column=0, sticky='nsew', padx=4, pady=4)
 
-        fps_frame = tk.LabelFrame(row1, text=" FPS ", font=('Microsoft YaHei UI', 9, 'bold'),
-                                  fg=COLORS['accent'], bg=COLORS['white'])
-        fps_frame.pack(side='left', fill='both', expand=True, padx=4, pady=4)
+        cpu_frame = tk.LabelFrame(left_col, text=" CPU ", font=('Microsoft YaHei UI', 9, 'bold'),
+                                   fg=COLORS['info'], bg=COLORS['white'])
+        cpu_frame.pack(fill='both', expand=True, pady=(0, 4))
 
-        cpu_frame = tk.LabelFrame(row1, text=" CPU ", font=('Microsoft YaHei UI', 9, 'bold'),
-                                  fg=COLORS['info'], bg=COLORS['white'])
-        cpu_frame.pack(side='left', fill='both', expand=True, padx=4, pady=4)
+        mem_frame = tk.LabelFrame(left_col, text=" 可用内存 ", font=('Microsoft YaHei UI', 9, 'bold'),
+                                   fg=COLORS['success'], bg=COLORS['white'])
+        mem_frame.pack(fill='both', expand=True, pady=4)
 
-        # 第二行：内存 和 GPU
-        row2 = tk.Frame(charts_frame, bg=COLORS['bg'])
-        row2.pack(fill='x', expand=True)
+        gpu_frame = tk.LabelFrame(left_col, text=" GPU ", font=('Microsoft YaHei UI', 9, 'bold'),
+                                   fg=COLORS['primary'], bg=COLORS['white'])
+        gpu_frame.pack(fill='both', expand=True, pady=(4, 0))
 
-        mem_frame = tk.LabelFrame(row2, text=" 可用内存 ", font=('Microsoft YaHei UI', 9, 'bold'),
-                                  fg=COLORS['success'], bg=COLORS['white'])
-        mem_frame.pack(side='left', fill='both', expand=True, padx=4, pady=4)
+        # 右列：应用监控面板（初始隐藏）
+        self.app_col = tk.Frame(charts_frame, bg=COLORS['bg'])
+        # 不 grid，初始隐藏
 
-        gpu_frame = tk.LabelFrame(row2, text=" GPU ", font=('Microsoft YaHei UI', 9, 'bold'),
-                                  fg=COLORS['primary'], bg=COLORS['white'])
-        gpu_frame.pack(side='left', fill='both', expand=True, padx=4, pady=4)
+        app_cpu_frame = tk.LabelFrame(self.app_col, text=" 应用CPU ", font=('Microsoft YaHei UI', 9, 'bold'),
+                                        fg=COLORS['accent'], bg=COLORS['white'])
+        app_cpu_frame.pack(fill='both', expand=True, pady=(0, 4))
 
-        # 创建图表 (FPS显示整数，其他显示1位小数)
+        app_mem_frame = tk.LabelFrame(self.app_col, text=" 应用内存 ", font=('Microsoft YaHei UI', 9, 'bold'),
+                                        fg=COLORS['accent'], bg=COLORS['white'])
+        app_mem_frame.pack(fill='both', expand=True, pady=4)
+
+        app_gpu_frame = tk.LabelFrame(self.app_col, text=" 应用GPU ", font=('Microsoft YaHei UI', 9, 'bold'),
+                                        fg=COLORS['accent'], bg=COLORS['white'])
+        app_gpu_frame.pack(fill='both', expand=True, pady=(4, 0))
+
+        # 创建图表（统一创建）
         self.charts = {}
-        self.charts['fps'] = PerfChart(fps_frame, 'FPS Performance', 'FPS', '#E74C3C', fmt='.0f', ylim=(0, 120))
+        # 系统监控图表
         self.charts['cpu'] = PerfChart(cpu_frame, 'CPU Usage', 'CPU %', '#3498DB', ylim=(0, 100))
         self.charts['mem'] = PerfChart(mem_frame, 'Available Memory', 'MB', '#27AE60', ylim=(0, 8192))
         self.charts['gpu'] = PerfChart(gpu_frame, 'GPU Usage', 'GPU %', '#2B5797', ylim=(0, 100))
+        # 应用监控图表
+        self.charts['app_cpu'] = PerfChart(app_cpu_frame, 'App CPU', 'CPU %', '#E74C3C', ylim=(0, 100))
+        self.charts['app_mem'] = PerfChart(app_mem_frame, 'App Memory', 'MB', '#9B59B6', ylim=(0, 1000))
+        self.charts['app_gpu'] = PerfChart(app_gpu_frame, 'App GPU', 'GPU %', '#F39C12', ylim=(0, 100))
+        # 保存应用监控的LabelFrame引用用于更新标题
+        self.app_cpu_frame = app_cpu_frame
 
         # 初始化监控状态
         self.perf_running = False
@@ -1891,6 +1977,8 @@ class ADBTool:
     def _on_closing(self):
         if self.recording:
             self.stop_record()
+        if self.perf_running:
+            self.stop_perf_monitor()
         self.root.destroy()
 
     # ── 录屏 ──
@@ -2428,7 +2516,160 @@ class ADBTool:
         except subprocess.CalledProcessError as e:
             messagebox.showerror("错误", f"导出文件失败: {e}")
 
+    # ── 应用过滤 ──
+    def _load_top_processes(self):
+        """从 adb shell top 提取前 10 应用进程名，填入下拉框"""
+        try:
+            # 使用 top -b -n 1 获取进程列表
+            result = subprocess.check_output(
+                'adb shell "top -b -n 1"',
+                shell=True, text=True, timeout=10
+            )
+            lines = result.strip().splitlines()
+            # 从第 6 行开始是进程数据
+            names = []
+            seen = set()
+            # 要过滤的系统命令（包含空格的）
+            skip_patterns = ('logcat', 'sleep', 'top', 'sh -c', 'awk', 'grep', 'tail', 'head', 'sed')
+            for line in lines[5:]:
+                parts = line.split()
+                if len(parts) < 12:
+                    continue
+                # 进程名从第12列开始（可能有空格），且第12列之后不能有其他列
+                if len(parts) > 13:
+                    continue
+                name = ' '.join(parts[12:])
+                # 过滤掉内核线程（以 [ 开头）
+                if name.startswith('['):
+                    continue
+                # 过滤掉系统命令
+                if any(name == p or name.startswith(p + ' ') for p in skip_patterns):
+                    continue
+                if name in seen:
+                    continue
+                seen.add(name)
+                names.append(name)
+                if len(names) >= 15:
+                    break
+            vals = names if names else ['无数据']
+            self.root.after(0, lambda v=vals: self.perf_app_combo.config(values=v))
+        except Exception:
+            self.root.after(0, lambda: self.perf_app_combo.config(values=['获取失败']))
+
+    def _get_app_stats(self):
+        """采集当前选中进程的 CPU、内存、GPU 占用，返回 (cpu, mem, gpu, pid)，同时保存原始 top 数据"""
+        app_name = self.perf_app_filter.get().strip()
+        if not app_name:
+            return None, None, None, None
+        ts_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        try:
+            # 获取原始 top 数据
+            out = subprocess.check_output(
+                'adb shell "top -b -n 1"',
+                shell=True, text=True, timeout=5
+            )
+            # 保存原始 top 数据
+            f = getattr(self, '_perf_csv_top_raw', None)
+            if f and f[1]:
+                try:
+                    f[1].write(f'{ts_str},{out.strip().replace(",", ";")}\n')
+                    f[1].flush()
+                except Exception:
+                    pass
+            # 提取目标进程数据
+            lines = [l for l in out.strip().splitlines() if app_name in l]
+            if not lines:
+                return None, None, None, None
+            parts = lines[0].split()
+            # top 输出格式：PID USER PR NI VIRT RES SHR S[%CPU]%SCPU %MEM TIME+ ARGS
+            # 索引：      0   1   2  3   4   5   6 7   8     9   10   11+ ...
+            if len(parts) < 11:
+                return None, None, None, None
+            pid = parts[0]
+            cpu = parts[8]  # %CPU，无百分号
+            mem = parts[10]  # %MEM，无百分号
+            # 尝试获取GPU（通过dumpsys gfxinfo）
+            gpu = None
+            try:
+                gfx_out = subprocess.check_output(
+                    f'adb shell "dumpsys gfxinfo {app_name} | grep -i gpu | head -1"',
+                    shell=True, text=True, timeout=3
+                )
+                import re
+                m = re.search(r'(\d+(?:\.\d+)?)%', gfx_out)
+                if m:
+                    gpu = m.group(1)
+            except Exception:
+                pass
+            return cpu, mem, gpu, pid
+        except Exception:
+            return None, None, None, None
+
+    def _update_app_label(self, name, cpu, mem, gpu, pid, ts):
+        """更新应用监控图表"""
+        # 更新图表
+        if cpu is not None:
+            self.charts['app_cpu'].update(float(cpu))
+        if mem is not None:
+            self.charts['app_mem'].update(float(mem))
+        if gpu is not None:
+            self.charts['app_gpu'].update(float(gpu))
+        # 更新图表标题显示进程名和PID
+        if name and pid:
+            self.app_cpu_frame.config(text=f" 应用CPU [{name}|PID:{pid}] ")
+
+    def _save_qnx_slog2(self):
+        """保存 QNX slog2 日志到 CSV"""
+        ts_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        try:
+            dev_arg = ['-s', DEVICE_ID] if DEVICE_ID else []
+            p = subprocess.Popen(
+                ['adb'] + dev_arg + ['shell', '/vendor/bin/busybox', 'tail', '-c', '8192',
+                 '/share/log/slog2/slog2.log'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            out_bytes, _ = p.communicate(timeout=10)
+            text = out_bytes.decode('utf-8', errors='replace')
+            f = getattr(self, '_perf_csv_qnx_slog2', None)
+            if f and f[1]:
+                try:
+                    lines = [l for l in text.split('\n') if l and '\x00' not in l]
+                    for line in lines[-20:]:
+                        f[1].write(f'{ts_str},{line.replace(",", ";")}\n')
+                    f[1].flush()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     # ── 性能监控 ──
+    def _get_platform(self):
+        """根据所选平台分发采集函数，返回 (fps_fn, cpu-fn, mem-fn, gpu-fn)"""
+        platform = self.perf_platform.get()
+        if platform == 'SA8295':
+            return _get_fps, _get_cpu, _get_mem, _get_gpu
+        elif platform == 'SA8155':
+            # TODO: SA8155 采集逻辑
+            return _get_fps, _get_cpu, _get_mem, _get_gpu
+        elif platform == 'RK3588':
+            # TODO: RK3588 采集逻辑
+            return _get_fps, _get_cpu, _get_mem, _get_gpu
+        elif platform == 'S8838':
+            # TODO: S8838 采集逻辑
+            return _get_fps, _get_cpu, _get_mem, _get_gpu
+        else:
+            return _get_fps, _get_cpu, _get_mem, _get_gpu
+
+    def _perf_write_row(self, metric_key, ts_str, value):
+        """线程安全写入单条记录到 CSV"""
+        f = getattr(self, f'_perf_csv_{metric_key}', None)
+        if f and f[1]:
+            try:
+                f[1].write(f'{ts_str},{value if value is not None else ""}\n')
+                f[1].flush()
+            except Exception:
+                pass
+
     def start_perf_monitor(self):
         """启动性能监控（四个独立线程）"""
         global DEVICE_ID, _perf_state
@@ -2441,10 +2682,10 @@ class ADBTool:
 
         # 重置状态
         _perf_state = {
-            'fps': {'last_vsync': 0, 'last_time': None, 'initialized': False, 'value': None},
             'cpu': {'last_total': 0, 'last_idle': 0, 'initialized': False, 'value': None},
             'mem': {'value': None},
-            'gpu': {'last_busy': 0, 'last_total': 0, 'initialized': False, 'value': None}
+            'gpu': {'last_busy': 0, 'last_total': 0, 'initialized': False, 'value': None},
+            'app': {'value': None}
         }
 
         for chart in self.charts.values():
@@ -2455,48 +2696,104 @@ class ADBTool:
         if total_mem:
             self.charts['mem'].set_ylim(0, total_mem)
 
+        # ── 创建会话文件夹 ──
+        session_ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+        script_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
+        session_dir = os.path.join(script_dir, f'log_{session_ts}')
+        try:
+            os.makedirs(session_dir, exist_ok=True)
+        except Exception as e:
+            messagebox.showerror('错误', f'无法创建日志目录：{e}')
+            return
+
+        self._perf_session_dir = session_dir
+        self._perf_session_ts = session_ts
+
+        # ── 打开各指标 CSV 文件 ──
+        for k in ('cpu', 'mem', 'gpu', 'app', 'top_raw', 'qnx_slog2'):
+            fpath = os.path.join(session_dir, f'{k}.csv')
+            try:
+                f = open(fpath, 'w', encoding='utf-8')
+                f.write('timestamp,value\n')
+                f.flush()
+                setattr(self, f'_perf_csv_{k}', (fpath, f))
+            except Exception as e:
+                messagebox.showerror('错误', f'无法创建 {k}.csv：{e}')
+                return
+
         self.perf_session = {'samples': [], 'start': time.time()}
         self.perf_running = True
 
-        # 四个线程回调：只更新 _perf_state + 刷新 UI，不记录样本
+        # 四个线程回调：更新 _perf_state + 刷新 UI + 写入 CSV
         def make_callback(metric_key):
             def callback(value):
                 if not self.perf_running:
                     return
                 _perf_state[metric_key]['value'] = value
                 _perf_state[metric_key]['ts'] = time.time()
-                self.root.after(0, lambda k=metric_key, v=value: self.charts[k].update(v))
+                if metric_key != 'app':  # app 不画图，只更新标签
+                    self.root.after(0, lambda k=metric_key, v=value: self.charts[k].update(v))
                 self.root.after(0, self._update_perf_cnt)
+                # 写入原始数据
+                ts_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                self.root.after(0, lambda k=metric_key, t=ts_str, v=value: self._perf_write_row(k, t, v))
+                # GPU 监控时同时保存 slog2 日志
+                if metric_key == 'gpu':
+                    self.root.after(0, self._save_qnx_slog2)
             return callback
 
-        # 创建并启动四个独立监控线程
+        def make_app_callback():
+            """应用监控回调：采集进程 CPU/内存/GPU，更新图表"""
+            def callback(_):
+                if not self.perf_running:
+                    return
+                cpu, mem, gpu, pid = self._get_app_stats()
+                app_name = self.perf_app_filter.get().strip()
+                _perf_state['app']['value'] = f'{cpu}|{mem}|{gpu}|{pid}'
+                _perf_state['app']['ts'] = time.time()
+                ts_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                self.root.after(0, lambda c=cpu, m=mem, g=gpu, p=pid, n=app_name, t=ts_str:
+                    self._update_app_label(n, c, m, g, p, t))
+                self.root.after(0, lambda c=cpu, m=mem, g=gpu, p=pid, t=ts_str:
+                    self._perf_write_row('app', t, f'{c or "-"},{m or "-"},{g or "-"},{p or "-"}'))
+            return callback
+
+        # 按平台获取采集函数
+        _, get_cpu_fn, get_mem_fn, get_gpu_fn = self._get_platform()
+
+        # 创建并启动独立监控线程
         self.perf_threads = {
-            'fps': FPSMonitorThread(interval=1.0,  callback=make_callback('fps')),
-            'cpu': CPUMonitorThread(interval=2.0,  callback=make_callback('cpu')),
-            'mem': MemMonitorThread(interval=2.0,  callback=make_callback('mem')),
-            'gpu': GPUMonitorThread(interval=1.0,  callback=make_callback('gpu')),
+            'cpu': CPUMonitorThread(interval=2.0,  callback=make_callback('cpu'), collect_fn=get_cpu_fn),
+            'mem': MemMonitorThread(interval=2.0,  callback=make_callback('mem'), collect_fn=get_mem_fn),
+            'gpu': GPUMonitorThread(interval=1.0,  callback=make_callback('gpu'), collect_fn=get_gpu_fn),
         }
+
+        # 应用监控线程（独立定时轮询，间隔 3s）
+        if self.perf_app_enabled.get() and self.perf_app_filter.get().strip():
+            self.perf_threads['app'] = _AppMonitorThread(
+                interval=3.0, callback=make_app_callback()
+            )
 
         for t in self.perf_threads.values():
             t.start()
 
-        # 统一快照：每 2 秒采集一轮完整数据（一条记录 = 四个指标同时刻快照）
+        # 统一快照：每 2 秒采集一轮完整数据
         def _snapshot():
             if not self.perf_running:
                 return
             ts = datetime.now().strftime('%H:%M:%S')
             sample = {'ts': ts}
-            for k in ('fps', 'cpu', 'mem', 'gpu'):
+            for k in ('cpu', 'mem', 'gpu', 'app'):
                 sample[k] = _perf_state.get(k, {}).get('value')
             self.perf_session['samples'].append(sample)
             self.root.after(2000, _snapshot)
 
         self.root.after(2000, _snapshot)
-        self.lbl_perf_status.config(text="状态: 监控中...")
+        self.lbl_perf_status.config(text=f"状态: 监控中...  [{session_ts}]")
         self._update_perf_dur()
 
     def stop_perf_monitor(self):
-        """停止性能监控（停止所有独立线程）"""
+        """停止性能监控（停止所有独立线程 + 关闭 CSV 文件）"""
         if not self.perf_running:
             return
         self.perf_running = False
@@ -2505,7 +2802,21 @@ class ADBTool:
         for t in self.perf_threads.values():
             t.stop()
 
-        self.lbl_perf_status.config(text="状态: 已停止")
+        # 关闭所有 CSV 文件
+        for k in ('cpu', 'mem', 'gpu', 'app', 'top_raw', 'qnx_slog2'):
+            attr = f'_perf_csv_{k}'
+            if hasattr(self, attr):
+                fpath, f = getattr(self, attr)
+                try:
+                    f.close()
+                except Exception:
+                    pass
+                delattr(self, attr)
+
+        self.lbl_perf_status.config(text=f"状态: 已停止")
+        session_dir = getattr(self, '_perf_session_dir', '')
+        if session_dir:
+            messagebox.showinfo('保存完成', f'原始数据已保存至：\n{session_dir}')
 
     def _flush_perf_queue(self):
         """刷新图表队列"""
